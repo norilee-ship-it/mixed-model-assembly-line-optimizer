@@ -12,9 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.data_loader import load_problem, validate_problem
-from src.optimizer import (exterior_penalty_opt, objective_f0, optimize_sequence,
-                           slsqp_opt, verify_kkt)
-from src.robustness import monte_carlo_eval
+from src.optimizer import (exterior_penalty_opt, objective_f0, optimize_energy, optimize_sequence,
+                           sequence_feasibility, slsqp_opt, verify_kkt)
+from src.robustness import calc_energy_kwh, calc_green_kpis, monte_carlo_eval
 from src.scheduler import calc_makespan
 
 
@@ -72,6 +72,62 @@ def test_validation_boundaries() -> None:
         assert "L ≤ 100" in str(exc)
     else:
         raise AssertionError("超出总工件数边界时应报错。")
+
+
+def test_v11_energy_constraints_and_deadline_rate() -> None:
+    """核验新能耗目标、H/D 独立残差、交期按期率和不可行拦截。"""
+    source = ROOT / "data" / "default_case.csv"
+    data = load_problem(source, available_hours=24.0, due_date=29.5)
+    sequence = np.array([0, 0, 1, 0, 1, 2, 2])
+    full_speed = np.ones(data.n_stations)
+    check = sequence_feasibility(sequence, data, full_speed, due_date=24.0)
+    assert check["capacity_feasible"]
+    assert not check["deadline_feasible"]
+    assert check["deadline_residual"] == 1.0
+
+    setup_total = 0.0
+    kpis = calc_green_kpis(full_speed, data.load_base, setup_total, beta=data.beta)
+    assert abs(calc_energy_kwh(full_speed, data.load_base, setup_total, data.beta)
+               - kpis["optimized_energy_kwh"]) < 1e-10
+    energy_result = optimize_energy(data, sequence=sequence)
+    assert energy_result["feasible"]
+    assert np.max(np.asarray(energy_result["capacity_residuals"])) <= 1e-6
+    assert float(energy_result["deadline_residual"]) <= 1e-6
+    assert abs(float(energy_result["energy_kwh"])
+               - calc_energy_kwh(np.asarray(energy_result["speeds"]), data.load_base,
+                                 setup_total, data.beta)) < 1e-8
+
+    impossible_due = optimize_energy(data, sequence=sequence, due_date=19.9)
+    assert not impossible_due["feasible"]
+    assert impossible_due["status"] == "deadline_infeasible"
+    capacity_data = load_problem(source, available_hours=10.0, due_date=29.5)
+    impossible_capacity = optimize_energy(capacity_data, sequence=sequence)
+    assert not impossible_capacity["feasible"]
+    assert impossible_capacity["status"] == "capacity_infeasible"
+    zero_noise_late = monte_carlo_eval(sequence, full_speed, data.processing_times,
+                                       data.setup_matrix, deadline=24.0, noise_level=0.0, n_sim=5)
+    zero_noise_ontime = monte_carlo_eval(sequence, full_speed, data.processing_times,
+                                         data.setup_matrix, deadline=29.5, noise_level=0.0, n_sim=5)
+    assert zero_noise_late["on_time_rate"] == 0.0
+    assert zero_noise_ontime["on_time_rate"] == 1.0
+
+
+def test_v11_builtin_defaults_and_large_feasibility() -> None:
+    """验收裁定的默认 H/D，并验证扩展算例可在 H=65,D=75 下求得可行解。"""
+    default = load_problem(ROOT / "data" / "default_case.csv", available_hours=24.0, due_date=29.5)
+    assert default.available_hours == 24.0 and default.due_date == 29.5
+    large = load_problem(ROOT / "data" / "large_case_sdst.csv", available_hours=65.0, due_date=75.0)
+    result = optimize_energy(large, due_date=75.0, max_iter=1500)
+    assert result["feasible"]
+    assert np.max(np.asarray(result["capacity_residuals"])) <= 1e-6
+    assert float(result["deadline_residual"]) <= 1e-6
+    for kwargs in ({"available_hours": 0}, {"due_date": 0}):
+        try:
+            load_problem(ROOT / "data" / "default_case.csv", **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"非法时间参数未被拒绝：{kwargs}")
 
 
 if __name__ == "__main__":

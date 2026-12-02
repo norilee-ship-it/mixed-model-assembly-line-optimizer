@@ -18,10 +18,16 @@ class ProblemData:
     demand: np.ndarray
     processing_times: np.ndarray
     setup_matrix: np.ndarray | None = None
-    t_max: float = 24.0
+    available_hours: float = 24.0
+    due_date: float = 24.0
     beta: float = 8.0
     v_lo: float = 0.85
     v_hi: float = 1.25
+
+    @property
+    def t_max(self) -> float:
+        """旧接口兼容别名，表示工位可用工时 H，不表示订单交期。"""
+        return self.available_hours
 
     @property
     def n_products(self) -> int:
@@ -49,12 +55,21 @@ def validate_problem(
     demand: np.ndarray,
     processing_times: np.ndarray,
     setup_matrix: np.ndarray | None = None,
-    t_max: float = 24.0,
+    t_max: float | None = None,
     beta: float = 8.0,
     v_lo: float = 0.85,
     v_hi: float = 1.25,
+    *,
+    available_hours: float | None = None,
+    due_date: float | None = None,
 ) -> ProblemData:
     """校验输入形状、取值、参数和项目规模边界。"""
+    if t_max is not None and available_hours is not None and not np.isclose(t_max, available_hours):
+        raise ValueError("旧参数 t_max 与 available_hours 冲突；请只传入一个值或确保二者相同。")
+    hours = available_hours if available_hours is not None else t_max
+    hours = 24.0 if hours is None else float(hours)
+    # 未提供 D 时用 H 作为兼容占位值；产品驾驶舱会传入已裁定的算例交期。
+    deadline = hours if due_date is None else float(due_date)
     ids = tuple(str(x) for x in product_ids)
     d = np.asarray(demand)
     times = np.asarray(processing_times, dtype=float)
@@ -74,8 +89,12 @@ def validate_problem(
         raise ValueError("单班总工件数必须满足 1 ≤ L ≤ 100。")
     if not np.all(np.isfinite(times)) or np.any(times < 0):
         raise ValueError("加工工时必须为有限的非负数。")
-    if not np.isfinite(t_max) or t_max <= 0 or not np.isfinite(beta) or beta < 0:
-        raise ValueError("T_max 必须为正数，beta 必须为非负数。")
+    if not np.isfinite(hours) or hours <= 0:
+        raise ValueError("available_hours (H) 必须为有限正数。")
+    if not np.isfinite(deadline) or deadline <= 0:
+        raise ValueError("due_date (D) 必须为有限正数。")
+    if not np.isfinite(beta) or beta < 0:
+        raise ValueError("beta 必须为有限非负数。")
     if not (0 < v_lo <= v_hi) or not np.isfinite(v_lo + v_hi):
         raise ValueError("速度上下界必须满足 0 < v_lo ≤ v_hi。")
     setup: np.ndarray | None = None
@@ -87,17 +106,29 @@ def validate_problem(
             raise ValueError("换型时间必须为有限的非负数。")
         if not np.allclose(np.diag(setup), 0.0):
             raise ValueError("换型矩阵对角线必须为零。")
-    return ProblemData(ids, d.astype(int), times, setup, float(t_max), float(beta), float(v_lo), float(v_hi))
+    return ProblemData(
+        product_ids=ids,
+        demand=d.astype(int),
+        processing_times=times,
+        setup_matrix=setup,
+        available_hours=float(hours),
+        due_date=float(deadline),
+        beta=float(beta),
+        v_lo=float(v_lo),
+        v_hi=float(v_hi),
+    )
 
 
 def load_problem(
     source: str | Path | IO[str] | pd.DataFrame,
     setup_matrix: np.ndarray | None = None,
     *,
-    t_max: float = 24.0,
+    t_max: float | None = None,
     beta: float = 8.0,
     v_lo: float = 0.85,
     v_hi: float = 1.25,
+    available_hours: float | None = None,
+    due_date: float | None = None,
 ) -> ProblemData:
     """从 CSV、文件对象或 DataFrame 解析首列产品编号、需求量和工位工时。"""
     frame = source.copy() if isinstance(source, pd.DataFrame) else pd.read_csv(source)
@@ -117,4 +148,15 @@ def load_problem(
         raise ValueError("需求量和工位工时列必须为数值。") from exc
     if setup_matrix is None and setup_columns:
         setup_matrix = frame[setup_columns].apply(pd.to_numeric, errors="raise").to_numpy(dtype=float)
-    return validate_problem(ids, demand, times, setup_matrix, t_max, beta, v_lo, v_hi)
+    return validate_problem(
+        ids,
+        demand,
+        times,
+        setup_matrix,
+        t_max,
+        beta,
+        v_lo,
+        v_hi,
+        available_hours=available_hours,
+        due_date=due_date,
+    )

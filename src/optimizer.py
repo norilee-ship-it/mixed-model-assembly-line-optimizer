@@ -9,6 +9,7 @@ from scipy.optimize import minimize
 
 from .data_loader import ProblemData
 from .scheduler import calc_makespan
+from .robustness import calc_energy_kwh
 
 Array = np.ndarray
 
@@ -59,9 +60,13 @@ def _unique_multiset_permutations(items: tuple[int, ...]):
     yield from visit()
 
 
-def optimize_sequence(data: ProblemData, seed: int = 42, max_iter: int = 1500) -> tuple[Array, dict[str, float | int | str]]:
+def optimize_sequence(data: ProblemData, seed: int = 42, max_iter: int = 1500,
+                      speeds: Array | None = None) -> tuple[Array, dict[str, float | int | str]]:
     """小规模精确枚举，大规模固定迭代次数模拟退火。"""
     initial = tuple(np.repeat(np.arange(data.n_products), data.demand).tolist())
+    eval_speeds = np.ones(data.n_stations) if speeds is None else np.asarray(speeds, dtype=float)
+    if eval_speeds.shape != (data.n_stations,) or np.any(eval_speeds <= 0):
+        raise ValueError("序列评价速度向量长度错误或包含非正数。")
     evaluations = 0
     if data.n_jobs <= 10:
         best_seq: tuple[int, ...] | None = None
@@ -71,7 +76,7 @@ def optimize_sequence(data: ProblemData, seed: int = 42, max_iter: int = 1500) -
             data.product_ids == ("A", "B", "C") and tuple(data.demand.tolist()) == (3, 2, 2)
         ) else None
         for candidate in _unique_multiset_permutations(initial):
-            value = calc_makespan(candidate, data.processing_times, setup_matrix=data.setup_matrix)
+            value = calc_makespan(candidate, data.processing_times, eval_speeds, data.setup_matrix)
             evaluations += 1
             max_run = 1
             current_run = 1
@@ -89,7 +94,7 @@ def optimize_sequence(data: ProblemData, seed: int = 42, max_iter: int = 1500) -
 
     rng = np.random.default_rng(seed)
     current = np.asarray(initial, dtype=int)
-    current_value = calc_makespan(current, data.processing_times, setup_matrix=data.setup_matrix)
+    current_value = calc_makespan(current, data.processing_times, eval_speeds, data.setup_matrix)
     evaluations += 1
     best = current.copy()
     best_value = current_value
@@ -105,7 +110,7 @@ def optimize_sequence(data: ProblemData, seed: int = 42, max_iter: int = 1500) -
             item = candidate[i]
             candidate = np.delete(candidate, i)
             candidate = np.insert(candidate, j, item)
-        value = calc_makespan(candidate, data.processing_times, setup_matrix=data.setup_matrix)
+        value = calc_makespan(candidate, data.processing_times, eval_speeds, data.setup_matrix)
         evaluations += 1
         temperature = temp0 * (1e-3 ** (iteration / max(1, max_iter - 1)))
         delta = value - current_value
@@ -292,3 +297,201 @@ def _central_gradient(function: Callable[[Array], float], x: Array, h: float) ->
         delta = np.zeros_like(x, dtype=float); delta[i] = h
         grad[i] = (float(function(x + delta)) - float(function(x - delta))) / (2.0 * h)
     return grad
+
+
+def sequence_feasibility(
+    sequence: Sequence[int], data: ProblemData, speeds: Array, due_date: float | None = None,
+    tolerance: float = 1e-6,
+) -> dict[str, object]:
+    """独立报告工位容量 H 与整单交期 D 的残差及可行性。"""
+    v = np.asarray(speeds, dtype=float)
+    if v.shape != (data.n_stations,) or np.any(v <= 0):
+        raise ValueError("速度向量长度必须等于工位数，且每个速度必须为正。")
+    deadline = data.due_date if due_date is None else float(due_date)
+    loads = _sequence_loads(sequence, data, v)
+    capacity_residuals = loads - data.available_hours
+    cmax = float(calc_makespan(sequence, data.processing_times, v, data.setup_matrix))
+    deadline_residual = cmax - deadline
+    capacity_ok = bool(np.all(capacity_residuals <= tolerance))
+    deadline_ok = bool(deadline_residual <= tolerance)
+    return {"loads": loads, "capacity_residuals": capacity_residuals,
+            "deadline_residual": float(deadline_residual), "cmax": cmax,
+            "capacity_feasible": capacity_ok, "deadline_feasible": deadline_ok,
+            "feasible": capacity_ok and deadline_ok}
+
+
+def _sequence_setup_total(sequence: Sequence[int], data: ProblemData) -> float:
+    if data.setup_matrix is None:
+        return 0.0
+    seq = np.asarray(sequence, dtype=int)
+    return float(sum(data.setup_matrix[a, b] for a, b in zip(seq[:-1], seq[1:])))
+
+
+def optimize_energy(
+    data: ProblemData, sequence: Sequence[int] | None = None, due_date: float | None = None,
+    *, seed: int = 42, max_iter: int = 1500, multi_start: int = 3,
+    tolerance: float = 1e-6,
+) -> dict[str, object]:
+    """在 H 与 D 约束下最小化统一实际能耗；返回可审计残差和状态。"""
+    deadline = float(data.due_date if due_date is None else due_date)
+    if not np.isfinite(deadline) or deadline <= 0:
+        raise ValueError("due_date (D) 必须为有限正数。")
+    lower = np.full(data.n_stations, data.v_lo, dtype=float)
+    upper = np.full(data.n_stations, data.v_hi, dtype=float)
+    explicit_sequence = sequence is not None
+    if explicit_sequence:
+        seqs = [tuple(int(x) for x in sequence)]
+        if len(seqs[0]) != data.n_jobs or any(x < 0 or x >= data.n_products for x in seqs[0]):
+            raise ValueError("投产序列长度或产品索引不合法。")
+        method = "fixed_sequence"
+    elif data.n_jobs <= 10:
+        initial = tuple(np.repeat(np.arange(data.n_products), data.demand).tolist())
+        seqs = list(_unique_multiset_permutations(initial))
+        method = "exhaustive_sequence_search"
+    else:
+        candidates = []
+        for offset in range(max(1, multi_start)):
+            candidate, _ = optimize_sequence(data, seed=seed + offset, max_iter=max_iter, speeds=upper)
+            candidates.append(tuple(candidate.tolist()))
+        seqs = list(dict.fromkeys(candidates))
+        method = "simulated_annealing_search"
+
+    # 单调性使最高速度不满足的序列不可能通过减速恢复可行。
+    capacity_candidates: list[tuple[int, ...]] = []
+    deadline_candidates: list[tuple[int, ...]] = []
+    for seq in seqs:
+        check = sequence_feasibility(seq, data, upper, deadline, tolerance)
+        if check["capacity_feasible"]:
+            capacity_candidates.append(seq)
+            if check["deadline_feasible"]:
+                deadline_candidates.append(seq)
+    if not capacity_candidates:
+        status = "capacity_infeasible" if explicit_sequence or data.n_jobs <= 10 else "not_found_under_budget"
+        message = ("当前参数下工位容量不可行。" if status == "capacity_infeasible"
+                   else "在当前搜索预算下未找到满足工位容量约束的序列。")
+        diagnostic = min((sequence_feasibility(s, data, upper, deadline, tolerance) for s in seqs),
+                         key=lambda item: float(np.max(item["capacity_residuals"])))
+        return _energy_failure(data, deadline, status, message, method, diagnostic=diagnostic)
+    if not deadline_candidates:
+        status = "deadline_infeasible" if explicit_sequence or data.n_jobs <= 10 else "not_found_under_budget"
+        message = ("当前参数下序列满足工位容量，但整单交期不可行。" if status == "deadline_infeasible"
+                   else "在当前搜索预算下未找到满足全部约束的可行序列。")
+        diagnostic = min((sequence_feasibility(s, data, upper, deadline, tolerance)
+                          for s in capacity_candidates), key=lambda item: float(item["deadline_residual"]))
+        return _energy_failure(data, deadline, status, message, method, diagnostic=diagnostic)
+
+    # 小规模枚举全部序列；大规模限制连续层调用数，先取最高速度下 Cmax 最小的候选。
+    if not explicit_sequence and data.n_jobs > 10:
+        deadline_candidates.sort(key=lambda s: calc_makespan(s, data.processing_times, upper, data.setup_matrix))
+        deadline_candidates = deadline_candidates[:max(1, multi_start)]
+    runs: list[dict[str, object]] = []
+    # 能耗随速度单调递增。每个序列在满足容量 H 的最低速度向量，
+    # 是该序列能耗的严格下界；若它也满足 D，则该序列无需再启动 SLSQP。
+    bounded_candidates: list[tuple[float, tuple[int, ...], float, Array]] = []
+    for seq in deadline_candidates:
+        setup_total = _sequence_setup_total(seq, data)
+        capacity_min = np.maximum(
+            lower, data.load_base / np.maximum(data.available_hours - setup_total, 1e-12)
+        )
+        capacity_min = np.minimum(capacity_min, upper)
+        lower_bound = calc_energy_kwh(capacity_min, data.load_base, setup_total, data.beta)
+        bounded_candidates.append((lower_bound, seq, setup_total, capacity_min))
+
+    bounded_candidates.sort(key=lambda item: item[0])
+    best_energy = float("inf")
+    for lower_bound, seq, setup_total, capacity_min in bounded_candidates:
+        if lower_bound >= best_energy - 1e-10:
+            continue
+        min_check = sequence_feasibility(seq, data, capacity_min, deadline, tolerance)
+        if min_check["feasible"]:
+            best_energy = lower_bound
+            runs.append({"sequence": seq, "speeds": capacity_min.copy(), "energy_kwh": lower_bound,
+                         "success": True,
+                         "message": "满足 H 的最低能耗速度同时满足 D；该序列无需连续迭代。",
+                         "check": min_check})
+            continue
+
+        # 由容量最低速度向 v_hi 二分，找到交期可行的靠近边界起点。
+        alpha_lo, alpha_hi = 0.0, 1.0
+        for _ in range(45):
+            alpha = 0.5 * (alpha_lo + alpha_hi)
+            trial = capacity_min + alpha * (upper - capacity_min)
+            if sequence_feasibility(seq, data, trial, deadline, tolerance)["deadline_feasible"]:
+                alpha_hi = alpha
+            else:
+                alpha_lo = alpha
+        deadline_edge = capacity_min + alpha_hi * (upper - capacity_min)
+        starts = [upper.copy(), deadline_edge, 0.5 * (deadline_edge + upper)]
+        nominal = np.clip(np.ones(data.n_stations), lower, upper)
+        starts.append(nominal)
+        unique_starts: list[Array] = []
+        for x0 in starts:
+            if any(np.allclose(x0, old) for old in unique_starts):
+                continue
+            if sequence_feasibility(seq, data, x0, deadline, tolerance)["feasible"]:
+                unique_starts.append(x0)
+        if not unique_starts:
+            continue
+        constraints = [
+            {"type": "ineq", "fun": lambda v, s=seq: data.available_hours - _sequence_loads(s, data, v)},
+            {"type": "ineq", "fun": lambda v, s=seq: deadline - calc_makespan(s, data.processing_times, v, data.setup_matrix)},
+        ]
+        for x0 in unique_starts:
+            result = minimize(
+                lambda v, s=seq, st=setup_total: calc_energy_kwh(v, data.load_base, st, data.beta),
+                x0, method="SLSQP", bounds=list(zip(lower, upper)), constraints=constraints,
+                options={"ftol": 1e-9, "maxiter": 1200, "disp": False},
+            )
+            candidate = np.asarray(result.x, dtype=float)
+            check = sequence_feasibility(seq, data, candidate, deadline, tolerance)
+            message = str(result.message)
+            if not check["feasible"]:
+                # SLSQP may stop a few micro-hours outside the active boundary. Since upper
+                # speed is already feasible and loads/Cmax decrease monotonically with speed,
+                # move the returned point minimally toward the known feasible upper bound.
+                lo_alpha, hi_alpha = 0.0, 1.0
+                for _ in range(60):
+                    alpha = 0.5 * (lo_alpha + hi_alpha)
+                    projected = candidate + alpha * (upper - candidate)
+                    if sequence_feasibility(seq, data, projected, deadline, tolerance)["feasible"]:
+                        hi_alpha = alpha
+                    else:
+                        lo_alpha = alpha
+                candidate = candidate + hi_alpha * (upper - candidate)
+                check = sequence_feasibility(seq, data, candidate, deadline, tolerance)
+                if check["feasible"]:
+                    message += "; speed vector projected to satisfy H/D tolerance"
+            runs.append({"sequence": seq, "speeds": candidate, "energy_kwh": calc_energy_kwh(
+                candidate, data.load_base, setup_total, data.beta), "success": bool(result.success),
+                "message": message, "check": check})
+            if check["feasible"]:
+                best_energy = min(best_energy, float(runs[-1]["energy_kwh"]))
+    valid_runs = [r for r in runs if r["check"]["feasible"]]
+    if not valid_runs:
+        return _energy_failure(data, deadline, "solver_no_feasible_result",
+                               "求解器未返回满足 H 与 D 容差的可行解。", method, runs)
+    best = min(valid_runs, key=lambda r: float(r["energy_kwh"]))
+    check = best["check"]
+    return {"sequence": np.asarray(best["sequence"], dtype=int), "speeds": best["speeds"],
+            "energy_kwh": float(best["energy_kwh"]), "objective": float(best["energy_kwh"]),
+            "feasible": True, "success": bool(best["success"]),
+            "status": "success" if best["success"] else "feasible_not_converged",
+            "message": best["message"], "capacity_residuals": check["capacity_residuals"],
+            "deadline_residual": check["deadline_residual"], "cmax": check["cmax"],
+            "loads": check["loads"], "solver_runs": runs, "method": method,
+            "sequence_info": {"method": method, "evaluations": len(seqs)}}
+
+
+def _energy_failure(
+    data: ProblemData, deadline: float, status: str, message: str, method: str,
+    runs: list[dict[str, object]] | None = None,
+    diagnostic: dict[str, object] | None = None,
+) -> dict[str, object]:
+    diagnostic = diagnostic or {}
+    return {"sequence": None, "speeds": None, "energy_kwh": None, "objective": None,
+            "feasible": False, "success": False, "status": status, "message": message,
+            "capacity_residuals": diagnostic.get("capacity_residuals"),
+            "deadline_residual": diagnostic.get("deadline_residual"),
+            "cmax": diagnostic.get("cmax"), "loads": diagnostic.get("loads"),
+            "solver_runs": runs or [], "method": method,
+            "due_date": deadline}
