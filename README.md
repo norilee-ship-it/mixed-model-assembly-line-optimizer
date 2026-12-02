@@ -94,3 +94,9 @@ E(σ, v) = Σ_j β · v_j³ · (load_base_j / v_j + setup_total(σ))
 This repository is an industrial-engineering decision-support simulation prototype for mixed-model flow-shop scheduling. It supports exhaustive sequence evaluation for small orders, seeded simulated-annealing candidates for larger orders, sequence-dependent setup times, station-speed optimization under separate capacity H and order-deadline D constraints, Monte Carlo on-time assessment by D, green KPIs, and a Streamlit dashboard. The V1.1 energy interface minimizes estimated operating energy for competitive sequence candidates. It does not claim a globally joint optimum over all discrete sequences and continuous speeds.
 
 Install with `python -m pip install -r requirements.txt`, run checks with `python -m pytest -v`, and launch the dashboard with `python -m streamlit run app.py`. The dashboard exports the complete three-strategy schedule as UTF-8-SIG CSV.
+
+## 许可证 / License
+
+本项目采用 [MIT License](LICENSE)。使用、修改或分发本项目时，请保留许可证中的版权声明和许可文本。
+
+This project is licensed under the [MIT License](LICENSE). Please retain the copyright and permission notices when using, modifying, or distributing the software.
