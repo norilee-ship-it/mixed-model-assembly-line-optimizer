@@ -55,6 +55,9 @@ def plot_gantt_chart(
               ncol=min(3, len(handles)), frameon=True, framealpha=0.88, fontsize=8)
     ax.set_yticks([y_map[s] for s in stations], [f"M{s + 1}" for s in stations])
     ax.set_ylim(-0.65, len(stations) - 0.35)
+    # Rectangle patches do not reliably autoscale the x-axis; set the schedule horizon explicitly.
+    max_time = float(schedule_df[["setup_end", "proc_end"]].to_numpy(dtype=float).max())
+    ax.set_xlim(0.0, max(1.0, max_time * 1.03))
     ax.set_xlabel("时间（h）")
     ax.set_ylabel("工位")
     ax.set_title(title, loc="left", fontweight="bold", pad=28)
